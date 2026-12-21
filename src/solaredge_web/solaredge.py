@@ -13,6 +13,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
 
@@ -44,14 +45,20 @@ _LAYOUT_BASE_URL = "https://monitoring.solaredge.com/services/layout"
 _DASHBOARD_BASE_URL = "https://monitoring.solaredge.com/services/dashboard"
 
 _PLAYBACK_BASE_URL = f"{_LAYOUT_BASE_URL}/playback/site"
-# The compact endpoint returns a packed array; the verbose one returns explicit
-# per-measurement timestamps. They disagree on how the date range is read, see
-# ``_async_fetch_playback``.
-_PLAYBACK_COMPACT = "optimizers-compact"
-_PLAYBACK_VERBOSE = "optimizers"
+# Use the per-serial ``optimizers`` playback endpoint rather than
+# ``optimizers-compact``: the compact payload indexes ``compressPowerData`` by
+# physical PV module ID (not by ``optimizerSerials``), so sites without a
+# physical layout return no data (#13) and sites with multi-module optimizers
+# or layout/serial mismatches duplicate and shift series across devices (#17).
+_PLAYBACK_OPTIMIZERS = "optimizers"
 
-# Both playback endpoints reject a range wider than this with BAD_ARGUMENTS.
+# The playback endpoint rejects spans of 8 days or more with BAD_ARGUMENTS.
 _MAX_PLAYBACK_SPAN = timedelta(days=8)
+_DEFAULT_PLAYBACK_SPAN = timedelta(days=7, hours=23, minutes=59, seconds=59)
+# Bounds of all IANA UTC offsets (UTC-12 to UTC+14), used to cover a short
+# explicit site-local window in a single request before the site offset is known.
+_MIN_UTC_OFFSET = timedelta(hours=-12)
+_MAX_UTC_OFFSET = timedelta(hours=14)
 
 # Site-level production/consumption. The power endpoint answers in watts and
 # serves sub-daily slots; the energy endpoint answers in watt-hours and serves
@@ -600,103 +607,150 @@ class SolarEdgeWeb:
         """Get hourly energy data. Values are in Wh.
 
         Returns per-optimizer, per-string, per-inverter, and site-level data.
-        Uses compressPowerData (watts) from the playback API, converted to Wh
-        by multiplying by the 1-hour slot duration. String/inverter/site values
-        are aggregated by summing child optimizer values.
+        Uses hourly ``powerW`` (watts) from the per-serial ``optimizers``
+        playback endpoint, converted to Wh by multiplying by the 1-hour slot
+        duration. String/inverter/site values are aggregated by summing child
+        optimizer values.
 
-        Some sites answer the compact endpoint with a header-only payload; for
-        those the verbose ``optimizers`` endpoint is used as a fallback.
+        If start_date and end_date are both omitted, defaults to the last 7
+        days up to the end of today in the site's local time (192 hourly slots,
+        with empty ``values`` dicts for zero-production hours). The API rejects
+        spans of 8 days or more with HTTP 400, so the default is already at the
+        maximum.
 
-        If start_date/end_date are not provided, defaults to the last 7 days
-        up to the end of today (in local time). The API rejects ranges wider
-        than 7 days with HTTP 400, so the default is already at the maximum.
-
-        The last day of the window comes back short on sites west of UTC:
-        end-date is matched against a real UTC instant while slots are labelled
-        in the site's local time, so a naive end of 23:59:59 stops at
-        23:59:59Z, which is 16:59 local at UTC-7. Measured on one such site,
-        a day totals 40802 Wh when it is the last day of the window and
-        43207 Wh when it is an interior day.
-
-        Earlier days are unaffected, so callers polling a rolling window fill
-        the gap in on a later refresh, once that day is no longer last. This
-        is why passing no dates is fine for that pattern. An aware end_date
-        widens the window correctly, but the newest hours can still be empty:
-        per-optimizer playback data lags the site-level figures from
+        Per-optimizer playback data approximates measured totals from
+        :meth:`async_get_energy_totals` and can lag site-level figures from
         :meth:`async_get_site_energy` by an hour or two.
         """
         await self.async_get_equipment()
 
-        # Default to last 7 days up to the end of today (local time).
-        # The compact API interprets dates as the site's local timezone despite
-        # the Z suffix.
+        if start_date is None and end_date is None:
+            # Request the widest UTC window the API allows ending at the end of
+            # the current minute. Because no measurements exist in the future,
+            # this covers the full 7-day-plus-today site-local window in a
+            # single request for every timezone without needing to know the
+            # site's UTC offset beforehand.
+            end_utc = datetime.now(timezone.utc).replace(second=59, microsecond=0)
+            start_utc = end_utc - _DEFAULT_PLAYBACK_SPAN
+            _LOGGER.debug(
+                "Fetching playback data for site: %s (%s..%s)",
+                self.site_id,
+                start_utc,
+                end_utc,
+            )
+            resp_json = await self._async_fetch_playback(start_utc, end_utc)
+            observed = _extract_utc_offset(resp_json)
+            if observed is None:
+                _LOGGER.warning("No data returned in playback response for site %s.", self.site_id)
+                return []
+            self._site_utc_offset = observed
+            site_now = (end_utc + observed).replace(tzinfo=None)
+            window_start = (site_now - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
+            window_end = site_now.replace(hour=23, minute=59, second=59, microsecond=999999)
+            return _decode_playback(resp_json, self._site_structure, window_start, window_end)
+
         now = datetime.now()
-        if end_date is None:
-            end_date = now.replace(hour=23, minute=59, second=59, microsecond=999999)
-        if start_date is None:
-            start_date = (end_date - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
+        end_local = (
+            _as_naive(end_date) if end_date is not None else now.replace(hour=23, minute=59, second=59, microsecond=999999)
+        )
+        start_local = (
+            _as_naive(start_date)
+            if start_date is not None
+            else (end_local - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
+        )
 
         _LOGGER.debug(
             "Fetching playback data for site: %s (%s..%s)",
             self.site_id,
-            start_date,
-            end_date,
+            start_local,
+            end_local,
         )
 
-        if _as_naive(end_date) - _as_naive(start_date) > _MAX_PLAYBACK_SPAN:
+        span = end_local - start_local
+        if span >= _MAX_PLAYBACK_SPAN:
             _LOGGER.warning(
                 "Requested range %s..%s is wider than the 7 days the API allows; expect HTTP 400",
-                start_date,
-                end_date,
+                start_local,
+                end_local,
             )
 
-        resp_json = await self._async_fetch_playback(_PLAYBACK_COMPACT, start_date, end_date)
-        energy_data = _decode_playback(resp_json, start_date, self._site_structure)
-        if any(data.values for data in energy_data):
-            return energy_data
+        resp_json = await self._async_fetch_playback_local(start_local, end_local)
+        return _decode_playback(resp_json, self._site_structure, start_local, end_local)
 
-        # The compact endpoint returns HTTP 200 with an empty payload on some
-        # sites. Without this fallback every slot would be silently zero.
-        # See https://github.com/Solarlibs/solaredge-web/issues/13
-        _LOGGER.warning(
-            "The compact playback endpoint returned no measurements for site %s. "
-            "Falling back to the verbose optimizers endpoint",
-            self.site_id,
-        )
-        return await self._async_get_energy_data_verbose(_as_naive(start_date), _as_naive(end_date))
+    def _cached_site_timezone(self) -> ZoneInfo | None:
+        """Return a ZoneInfo for the cached siteTimeZone, if already fetched."""
+        tz_name = self._site_information.get("siteTimeZone")
+        if not isinstance(tz_name, str) or not tz_name:
+            return None
+        try:
+            return ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
 
-    async def _async_get_energy_data_verbose(self, start_date: datetime, end_date: datetime) -> list[EnergyData]:
-        """Fetch hourly energy data from the verbose playback endpoint.
+    async def _async_fetch_playback_local(self, start_local: datetime, end_local: datetime) -> dict[str, Any]:
+        """Fetch playback data covering a site-local ``[start_local, end_local)`` window.
 
-        The verbose endpoint reads the range as real UTC while the compact one
-        reads it as site-local, so the window has to be shifted by the site's
-        UTC offset. That offset is published nowhere in the layout, so it is
-        learned from the measurementTime of a first response and then cached;
-        re-reading it every time lets the cache self-correct across DST.
-        Widening the range instead is not an option: the API caps it at 7 days.
+        The ``optimizers`` playback endpoint reads ``start-date`` and
+        ``end-date`` as real UTC instants. To keep this to a single request:
+        1. If ``siteTimeZone`` is already cached, convert directly with ZoneInfo.
+        2. If a site UTC offset is already cached, shift by it (re-fetching once
+           only if the response's observed offset differs, e.g. across DST).
+        3. If the window is narrow enough to pad across all UTC offsets
+           (``UTC-12..UTC+14``) without exceeding the API's span limit, fetch
+           the padded window once and filter locally.
+        4. Otherwise probe with zero offset, learn the site offset, and shift.
         """
-        offset = self._site_utc_offset or timedelta(0)
-        resp_json = await self._async_fetch_playback(_PLAYBACK_VERBOSE, start_date - offset, end_date - offset)
+        span = end_local - start_local
+        site_tz = self._cached_site_timezone()
+        if site_tz is not None:
+            req_start = start_local.replace(tzinfo=site_tz).astimezone(timezone.utc)
+            req_end = end_local.replace(tzinfo=site_tz).astimezone(timezone.utc)
+            # Across a fall-back DST day a <8d local span can become >=8d in UTC.
+            if span < _MAX_PLAYBACK_SPAN and req_end - req_start >= _MAX_PLAYBACK_SPAN:
+                req_start = req_end - _DEFAULT_PLAYBACK_SPAN
+            resp_json = await self._async_fetch_playback(req_start, req_end)
+            observed = _extract_utc_offset(resp_json)
+            if observed is not None:
+                self._site_utc_offset = observed
+            return resp_json
 
+        if self._site_utc_offset is not None:
+            offset = self._site_utc_offset
+            resp_json = await self._async_fetch_playback(start_local - offset, end_local - offset)
+            observed = _extract_utc_offset(resp_json)
+            if observed is not None and observed != offset:
+                _LOGGER.debug("Site UTC offset is %s; re-requesting the shifted window", observed)
+                self._site_utc_offset = observed
+                resp_json = await self._async_fetch_playback(start_local - observed, end_local - observed)
+            return resp_json
+
+        pad_span = _MAX_UTC_OFFSET - _MIN_UTC_OFFSET
+        if span >= timedelta(0) and span + pad_span < _MAX_PLAYBACK_SPAN:
+            resp_json = await self._async_fetch_playback(
+                start_local - _MAX_UTC_OFFSET,
+                end_local - _MIN_UTC_OFFSET,
+            )
+            observed = _extract_utc_offset(resp_json)
+            if observed is not None:
+                self._site_utc_offset = observed
+            return resp_json
+
+        resp_json = await self._async_fetch_playback(start_local, end_local)
         observed = _extract_utc_offset(resp_json)
-        if observed is not None and observed != offset:
+        if observed is not None and observed != timedelta(0):
             _LOGGER.debug("Site UTC offset is %s; re-requesting the shifted window", observed)
             self._site_utc_offset = observed
-            resp_json = await self._async_fetch_playback(_PLAYBACK_VERBOSE, start_date - observed, end_date - observed)
-        elif observed is None:
+            resp_json = await self._async_fetch_playback(start_local - observed, end_local - observed)
+        elif observed is not None:
+            self._site_utc_offset = observed
+        else:
             _LOGGER.warning("Could not determine the site UTC offset for site %s", self.site_id)
+        return resp_json
 
-        return _decode_playback_verbose(resp_json, self._site_structure, start_date, end_date)
-
-    async def _async_fetch_playback(self, endpoint: str, start_date: datetime, end_date: datetime) -> dict[str, Any]:
-        """Fetch a playback response for the given endpoint and date range."""
-        # end-date is compared against a real UTC instant even though the slots
-        # come back labelled in the site's local time, so the last day of the
-        # window loses everything after that instant. Do not "fix" this by
-        # splitting the range into per-day requests: every day then becomes a
-        # last day and loses its evening. See async_get_energy_data.
+    async def _async_fetch_playback(self, start_date: datetime, end_date: datetime) -> dict[str, Any]:
+        """Fetch an ``optimizers`` playback response for the given UTC range."""
         url = (
-            f"{_PLAYBACK_BASE_URL}/{self.site_id}/{endpoint}"
+            f"{_PLAYBACK_BASE_URL}/{self.site_id}/{_PLAYBACK_OPTIMIZERS}"
             f"?resolution=hours"
             f"&start-date={_to_utc_iso(start_date)}&end-date={_to_utc_iso(end_date)}"
         )
@@ -1355,93 +1409,17 @@ def _add_value(values: dict[str, float], key: str, power_w: float) -> None:
     values[key] = values.get(key, 0.0) + power_w
 
 
-def _decode_playback(
-    resp_json: dict[str, Any],
-    start_date: datetime,
-    site_structure: dict[str, Any],
-) -> list[EnergyData]:
-    """Decode compact playback response into hourly EnergyData list.
-
-    The compressPowerData array has a header [version, data_start_idx], then
-    metadata pairs [meta_i, offset_i] per optimizer, then the power values.
-    For optimizer i at slot s: value = compressPowerData[data_start_idx + offset_i + s].
-    Values are in watts; with 1-hour slots, Wh = W * 1h.
-
-    In addition to per-optimizer values, string/inverter/site values are
-    aggregated by summing child optimizer values using the site layout.
-    """
-    serials: list[str] = list(resp_json.get("optimizerSerials", []))
-    compress_power: list[Any] = list(resp_json.get("compressPowerData", []))
+def _parse_iso_datetime(raw_time: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp, tolerating the ``Z`` suffix on Python 3.10."""
+    if not raw_time:
+        return None
+    text = str(raw_time)
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
     try:
-        time_slots = int(resp_json.get("timeSlotsCount", 0))
+        return datetime.fromisoformat(text)
     except (TypeError, ValueError):
-        _LOGGER.warning("Invalid timeSlotsCount in playback response: %r", resp_json.get("timeSlotsCount"))
-        return []
-
-    if not compress_power or time_slots == 0 or not serials:
-        _LOGGER.warning("No data returned or empty arrays in playback response.")
-        return []
-
-    # Header is [version, data_start_idx] followed by a [meta, offset] pair per
-    # optimizer. Anything shorter carries no measurements at all, which some
-    # sites return with HTTP 200. Reporting it beats emitting silent zeros.
-    header_len = 2 + 2 * len(serials)
-    if len(compress_power) <= header_len:
-        _LOGGER.warning(
-            "Playback response contains no measurements: compressPowerData has %s entries but %s optimizers need more than %s",
-            len(compress_power),
-            len(serials),
-            header_len,
-        )
-        return []
-
-    try:
-        data_start_idx = int(compress_power[1])
-    except (TypeError, ValueError):
-        _LOGGER.warning("Invalid compressPowerData header: %r", compress_power[:2])
-        return []
-
-    # Map each optimizer short serial to its parent names for aggregation.
-    opt_to_parents = _build_opt_to_parent_map(site_structure)
-    short_to_full = _collect_optimizer_serials(site_structure)
-
-    # The API returns slots in the site's local timezone, not UTC, despite the
-    # Z suffix in the request. We label slots with start_date as-is so callers
-    # can interpret them as local time and convert to UTC if needed.
-    slot_delta = timedelta(hours=1)
-
-    energy_data_list: list[EnergyData] = []
-    for slot in range(time_slots):
-        slot_time = start_date + slot_delta * slot
-        values: dict[str, float] = {}
-
-        for opt_idx, short_serial in enumerate(serials):
-            offset_idx = 3 + (opt_idx * 2)
-            if offset_idx >= len(compress_power):
-                continue
-            try:
-                offset = int(compress_power[offset_idx])
-            except (TypeError, ValueError):
-                continue
-            val_idx = data_start_idx + offset + slot
-            if offset < 0 or val_idx < 0 or val_idx >= len(compress_power):
-                continue
-
-            power_w = _as_float(compress_power[val_idx])
-            if power_w is None or power_w <= 0:
-                continue
-
-            # Per-optimizer value keyed by full serial (matching equipment dict).
-            _add_value(values, short_to_full.get(short_serial, short_serial), power_w)
-
-            # Aggregate into parent string, inverter, and site.
-            for parent_name in opt_to_parents.get(short_serial, []):
-                _add_value(values, parent_name, power_w)
-
-        energy_data_list.append(EnergyData(start_time=slot_time, values=values))
-
-    _LOGGER.debug("Decoded %s hourly slots for %s optimizers.", len(energy_data_list), len(serials))
-    return energy_data_list
+        return None
 
 
 def _measurement_types(has_storage: bool) -> list[str]:
@@ -1845,44 +1823,54 @@ def _decode_energy_graph(resp_json: dict[str, Any]) -> list[SiteEnergyData]:
 
 
 def _extract_utc_offset(resp_json: dict[str, Any]) -> timedelta | None:
-    """Read the site's UTC offset from the first dated measurement, if any."""
-    for entry in resp_json.get("optimizerPowerMeasurementsList", []):
-        for measurement in entry.get("powerMeasurements", []):
-            raw_time = measurement.get("measurementTime")
-            if not raw_time:
+    """Read the site's UTC offset from the most recent dated measurement, if any.
+
+    Using the latest measurement rather than the first keeps the offset
+    accurate on a DST transition day, when earlier days in a multi-day window
+    still carry the pre-transition offset.
+    """
+    latest_time: datetime | None = None
+    latest_offset: timedelta | None = None
+    for entry in resp_json.get("optimizerPowerMeasurementsList") or ():
+        for measurement in entry.get("powerMeasurements") or ():
+            parsed = _parse_iso_datetime(measurement.get("measurementTime"))
+            if parsed is None or parsed.tzinfo is None:
                 continue
-            try:
-                parsed = datetime.fromisoformat(raw_time)
-            except (TypeError, ValueError):
-                continue
-            if parsed.tzinfo is not None:
-                return parsed.utcoffset()
-    return None
+            if latest_time is None or parsed > latest_time:
+                latest_time = parsed
+                latest_offset = parsed.utcoffset()
+    return latest_offset
 
 
-def _decode_playback_verbose(
+def _decode_playback(
     resp_json: dict[str, Any],
     site_structure: dict[str, Any],
     start_date: datetime | None = None,
     end_date: datetime | None = None,
 ) -> list[EnergyData]:
-    """Decode the verbose playback response into an hourly EnergyData list.
+    """Decode the ``optimizers`` playback response into an hourly EnergyData list.
 
-    Unlike the compact response, each measurement carries an explicit
-    ``measurementTime`` already offset to the site's local timezone, so slot
-    times are read from the payload instead of being derived from start_date.
-    Only slots with production are present, and results are filtered to
-    [start_date, end_date] when given.
+    Each measurement carries an explicit ``measurementTime`` already offset to
+    the site's local timezone, so slot times are read from the payload rather
+    than derived from ``start_date``. Values are in watts; with 1-hour slots,
+    Wh = W * 1h. String/inverter/site values are aggregated by summing child
+    optimizer values using the site layout.
+
+    When ``start_date`` and ``end_date`` are provided and at least one positive
+    measurement falls in ``[start_date, end_date)``, every hourly slot in that
+    window is emitted (with an empty ``values`` dict for zero-production hours)
+    so callers overwriting a rolling window clear stale nighttime entries too.
+    When omitted, only slots with positive production are emitted.
     """
-    measurements_list: list[dict[str, Any]] = list(resp_json.get("optimizerPowerMeasurementsList", []))
+    measurements_list: list[dict[str, Any]] = list(resp_json.get("optimizerPowerMeasurementsList") or ())
     if not measurements_list:
-        _LOGGER.warning("No data returned in verbose playback response.")
+        _LOGGER.warning("No data returned in playback response.")
         return []
 
     opt_to_parents = _build_opt_to_parent_map(site_structure)
     short_to_full = _collect_optimizer_serials(site_structure)
-    window_start = _as_naive(start_date) if start_date else None
-    window_end = _as_naive(end_date) if end_date else None
+    window_start = _as_naive(start_date) if start_date is not None else None
+    window_end = _as_naive(end_date) if end_date is not None else None
 
     slots: dict[datetime, dict[str, float]] = {}
     for entry in measurements_list:
@@ -1892,19 +1880,16 @@ def _decode_playback_verbose(
         full_serial = short_to_full.get(short_serial, short_serial)
         parents = opt_to_parents.get(short_serial, [])
 
-        for measurement in entry.get("powerMeasurements", []):
-            raw_time = measurement.get("measurementTime")
-            if not raw_time:
+        for measurement in entry.get("powerMeasurements") or ():
+            parsed_time = _parse_iso_datetime(measurement.get("measurementTime"))
+            if parsed_time is None:
                 continue
-            try:
-                # The offset is the site's, so dropping it yields site-local time.
-                slot_time = _as_naive(datetime.fromisoformat(raw_time))
-                power_w = float(measurement.get("powerW"))
-            except (TypeError, ValueError):
+            # The offset is the site's, so dropping it yields site-local time.
+            slot_time = _as_naive(parsed_time)
+            power_w = _as_float(measurement.get("powerW"))
+            if power_w is None or not (power_w > 0):
                 continue
-            if power_w <= 0:
-                continue
-            if (window_start and slot_time < window_start) or (window_end and slot_time > window_end):
+            if (window_start is not None and slot_time < window_start) or (window_end is not None and slot_time >= window_end):
                 continue
 
             values = slots.setdefault(slot_time, {})
@@ -1912,7 +1897,20 @@ def _decode_playback_verbose(
             for parent_name in parents:
                 _add_value(values, parent_name, power_w)
 
-    _LOGGER.debug("Decoded %s hourly slots for %s optimizers (verbose).", len(slots), len(measurements_list))
+    if not slots:
+        _LOGGER.warning("No positive measurements returned in playback response.")
+        return []
+
+    if window_start is not None and window_end is not None:
+        slot_delta = timedelta(hours=1)
+        slot_time = window_start.replace(minute=0, second=0, microsecond=0)
+        if slot_time < window_start:
+            slot_time += slot_delta
+        while slot_time < window_end:
+            slots.setdefault(slot_time, {})
+            slot_time += slot_delta
+
+    _LOGGER.debug("Decoded %s hourly slots for %s optimizers.", len(slots), len(measurements_list))
     return [EnergyData(start_time=slot_time, values=slots[slot_time]) for slot_time in sorted(slots)]
 
 

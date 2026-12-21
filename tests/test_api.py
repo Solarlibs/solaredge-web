@@ -8,7 +8,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from http.cookies import Morsel
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -24,8 +24,8 @@ from solaredge_web.solaredge import (
     _decode_inverter_energy_totals,
     _decode_inverter_power,
     _decode_playback,
-    _decode_playback_verbose,
     _decode_site_power,
+    _extract_utc_offset,
     _parse_utc,
     _temperature_celsius,
     _to_utc_iso,
@@ -100,21 +100,33 @@ def test_build_opt_to_parent_map():
 
 
 def test_decode_playback_returns_optimizer_and_aggregated_values():
-    """Per-optimizer, string, inverter, and site values are all present."""
+    """Per-optimizer, string, inverter, and site values are all present in dense hourly slots."""
     resp = _load_fixture("playback.json")
-    equipment_json = _load_fixture("equipment.json")
-    site_structure = equipment_json["siteStructure"]
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
+    site_structure = _load_fixture("equipment.json")["siteStructure"]
 
-    result = _decode_playback(resp, start, site_structure)
+    result = _decode_playback(
+        resp,
+        site_structure,
+        datetime(2026, 7, 30, 0, 0),
+        datetime(2026, 7, 30, 4, 0),
+    )
 
-    assert len(result) == 4
+    assert [ed.start_time for ed in result] == [
+        datetime(2026, 7, 30, 0, 0),
+        datetime(2026, 7, 30, 1, 0),
+        datetime(2026, 7, 30, 2, 0),
+        datetime(2026, 7, 30, 3, 0),
+    ]
+    assert all(ed.start_time.tzinfo is None for ed in result)
+    assert result[0].values == {}
+    assert result[2].values == {}
+
     # Slot 1: opt0=100W, opt1=50W
-    #   7A012345-CA (opt)   = 100
-    #   7A012346-CA (opt)   = 50
-    #   7E012345_31 (string) = 150 (100 + 50)
+    #   7A012345-CA (opt)      = 100
+    #   7A012346-CA (opt)      = 50
+    #   7E012345_31 (string)   = 150 (100 + 50)
     #   7E012345-57 (inverter) = 150
-    #   TESTSITE01 (site)   = 150
+    #   TESTSITE01 (site)      = 150
     slot1 = result[1].values
     assert slot1["7A012345-CA"] == 100.0
     assert slot1["7A012346-CA"] == 50.0
@@ -131,35 +143,90 @@ def test_decode_playback_returns_optimizer_and_aggregated_values():
     assert slot3["TESTSITE01"] == 180.0
 
 
-def test_decode_playback_empty_response():
-    """Empty or malformed responses return an empty list."""
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    assert _decode_playback({}, start, {}) == []
-    assert _decode_playback({"timeSlotsCount": 0, "optimizerSerials": ["X"], "compressPowerData": [2.0, 6.0]}, start, {}) == []
-    assert _decode_playback({"timeSlotsCount": 4, "optimizerSerials": [], "compressPowerData": [2.0, 6.0]}, start, {}) == []
-
-
-def test_decode_playback_uses_power_not_normalized():
-    """Verify compressPowerData (watts) is used, not compressData (0..1)."""
+def test_decode_playback_without_window_returns_positive_slots_only():
+    """Without explicit bounds, only slots with positive production are returned."""
     resp = _load_fixture("playback.json")
-    equipment_json = _load_fixture("equipment.json")
-    site_structure = equipment_json["siteStructure"]
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
+    site_structure = _load_fixture("equipment.json")["siteStructure"]
 
-    result = _decode_playback(resp, start, site_structure)
+    result = _decode_playback(resp, site_structure)
 
-    # compressPowerData slot 1: 100.0, 50.0 (watts) -> 100, 50 Wh
-    # compressData slot 1: 0.25, 0.13 (normalized) -> would give 250, 130 if *1000
-    assert result[1].values["7A012345-CA"] == 100.0
-    assert result[1].values["7A012346-CA"] == 50.0
+    assert [ed.start_time for ed in result] == [
+        datetime(2026, 7, 30, 1, 0),
+        datetime(2026, 7, 30, 3, 0),
+        datetime(2026, 7, 31, 9, 0),
+    ]
+    assert all(ed.start_time.tzinfo is None for ed in result)
+
+
+def test_decode_playback_empty_or_zero_response(caplog):
+    """Empty, malformed, or zero-only responses return an empty list."""
+    with caplog.at_level(logging.WARNING):
+        assert _decode_playback({}, {}) == []
+        assert _decode_playback({"optimizerPowerMeasurementsList": []}, {}) == []
+        assert (
+            _decode_playback(
+                {
+                    "optimizerPowerMeasurementsList": [
+                        {
+                            "serial": "7A012345",
+                            "powerMeasurements": [
+                                {"measurementTime": "2026-07-30T01:00:00-07:00", "powerW": 0.0},
+                                {"measurementTime": "2026-07-30T02:00:00-07:00", "powerW": float("nan")},
+                                {"measurementTime": "not-a-time", "powerW": 50.0},
+                            ],
+                        }
+                    ]
+                },
+                {},
+                datetime(2026, 7, 30, 0, 0),
+                datetime(2026, 7, 30, 4, 0),
+            )
+            == []
+        )
+    assert "No positive measurements" in caplog.text
 
 
 def test_decode_playback_no_site_structure_uses_short_serials():
     """Without site structure, only short serials appear (no aggregation)."""
     resp = _load_fixture("playback.json")
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    result = _decode_playback(resp, start, {})
+    result = _decode_playback(resp, {}, datetime(2026, 7, 30, 0, 0), datetime(2026, 7, 30, 4, 0))
     assert result[1].values == {"7A012345": 100.0, "7A012346": 50.0}
+
+
+def test_decode_playback_handles_z_suffix_and_preserves_float_precision():
+    """UTC timestamps with a Z suffix parse on Python 3.10+ and keep float watts."""
+    resp = {
+        "optimizerPowerMeasurementsList": [
+            {
+                "serial": "7A012345-CA",
+                "powerMeasurements": [{"measurementTime": "2026-07-30T08:00:00Z", "powerW": 21.60664}],
+            }
+        ]
+    }
+    site_structure = _load_fixture("equipment.json")["siteStructure"]
+
+    result = _decode_playback(resp, site_structure)
+
+    assert len(result) == 1
+    assert result[0].start_time == datetime(2026, 7, 30, 8, 0)
+    assert result[0].values["7A012345-CA"] == pytest.approx(21.60664)
+    assert _extract_utc_offset(resp) == timedelta(0)
+
+
+def test_extract_utc_offset_uses_latest_measurement_across_dst():
+    """Across a DST transition, the offset comes from the newest measurement."""
+    resp = {
+        "optimizerPowerMeasurementsList": [
+            {
+                "serial": "7A012345",
+                "powerMeasurements": [
+                    {"measurementTime": "2026-10-31T12:00:00-07:00", "powerW": 100.0},
+                    {"measurementTime": "2026-11-01T12:00:00-08:00", "powerW": 100.0},
+                ],
+            }
+        ]
+    }
+    assert _extract_utc_offset(resp) == timedelta(hours=-8)
 
 
 async def test_async_get_equipment_parses_v2_site_structure():
@@ -276,7 +343,7 @@ async def test_async_get_equipment_include_inactive_returns_all():
 
 
 async def test_async_get_energy_data_includes_aggregations():
-    """async_get_energy_data returns per-optimizer, string, inverter, and site values."""
+    """async_get_energy_data returns dense hourly per-optimizer, string, inverter, and site values."""
     playback_json = _load_fixture("playback.json")
     equipment_json = _load_fixture("equipment.json")
 
@@ -295,6 +362,8 @@ async def test_async_get_energy_data_includes_aggregations():
     end = datetime(2026, 7, 30, 4, 0, 0, tzinfo=timezone.utc)
     result = await client.async_get_energy_data(start, end)
 
+    # Short explicit window is padded across all UTC offsets so it costs one request.
+    assert session.get.await_count == 2
     assert len(result) == 4
     slot1 = result[1].values
     assert slot1["7A012345-CA"] == 100.0
@@ -304,8 +373,8 @@ async def test_async_get_energy_data_includes_aggregations():
     assert slot1["TESTSITE01"] == 150.0
 
 
-async def test_async_get_energy_data_uses_correct_url():
-    """Verify the playback URL is built with UTC dates and resolution=hours."""
+async def test_async_get_energy_data_uses_optimizers_endpoint_and_pads_short_window():
+    """A short explicit window without a cached offset pads by [-14h, +12h] in one request."""
     playback_json = _load_fixture("playback.json")
     equipment_json = _load_fixture("equipment.json")
 
@@ -320,16 +389,53 @@ async def test_async_get_energy_data_uses_correct_url():
     client._last_login_time = 1e12
     client._auth_headers = {"Authorization": "Bearer test"}
 
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    end = datetime(2026, 7, 30, 4, 0, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 7, 30, 0, 0, 0)
+    end = datetime(2026, 7, 30, 4, 0, 0)
     await client.async_get_energy_data(start, end)
 
+    assert session.get.await_count == 2
     playback_call = session.get.await_args_list[1]
     url = playback_call.args[0]
-    assert "services/layout/playback/site/123/optimizers-compact" in url
+    assert "services/layout/playback/site/123/optimizers?" in url
     assert "resolution=hours" in url
-    assert "start-date=2026-07-30T00:00:00Z" in url
-    assert "end-date=2026-07-30T04:00:00Z" in url
+    assert "start-date=2026-07-29T10:00:00Z" in url
+    assert "end-date=2026-07-30T16:00:00Z" in url
+    assert client._site_utc_offset == timedelta(hours=-7)
+
+
+async def test_async_get_energy_data_default_uses_single_request_and_site_local_days():
+    """Default (no args) fetches the full 7-day-plus-today window in a single request."""
+    equipment_json = _load_fixture("equipment.json")
+    playback_json = _load_fixture("playback.json")
+    session_cookie = _make_cookie("se_monitoring_auth", "session_value")
+    session = _make_mock_session(cookies=[session_cookie])
+    session.get = AsyncMock(side_effect=[_mock_response(json_data=equipment_json), _mock_response(json_data=playback_json)])
+
+    client = SolarEdgeWeb("u", "p", "123", session, timeout=5)
+    client._last_login_time = 1e12
+    client._auth_headers = {"Authorization": "Bearer test"}
+
+    # UTC is already 2026-08-01 02:15Z, while the site (-07:00) is still on 2026-07-31 19:15.
+    fake_now = datetime(2026, 8, 1, 2, 15, 30, tzinfo=timezone.utc)
+    with patch("solaredge_web.solaredge.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        mock_dt.fromisoformat.side_effect = datetime.fromisoformat
+        result = await client.async_get_energy_data()
+
+    assert session.get.await_count == 2
+    url = session.get.await_args_list[1].args[0]
+    assert "services/layout/playback/site/123/optimizers?" in url
+    assert "start-date=2026-07-24T02:16:00Z" in url
+    assert "end-date=2026-08-01T02:15:59Z" in url
+    assert client._site_utc_offset == timedelta(hours=-7)
+
+    # Dense 192 hourly slots for site-local 2026-07-24 00:00 .. 2026-07-31 23:00.
+    assert len(result) == 192
+    assert result[0].start_time == datetime(2026, 7, 24, 0, 0)
+    assert result[-1].start_time == datetime(2026, 7, 31, 23, 0)
+    by_time = {ed.start_time: ed.values for ed in result}
+    assert by_time[datetime(2026, 7, 30, 1, 0)]["7A012345-CA"] == 100.0
+    assert by_time[datetime(2026, 7, 31, 9, 0)]["7A012346-CA"] == 42.0
 
 
 async def test_async_get_energy_data_sends_auth_and_csrf_headers():
@@ -349,8 +455,8 @@ async def test_async_get_energy_data_sends_auth_and_csrf_headers():
     client._last_login_time = 1e12
     client._auth_headers = {"Authorization": "Bearer test"}
 
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    end = datetime(2026, 7, 30, 4, 0, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 7, 30, 0, 0, 0)
+    end = datetime(2026, 7, 30, 4, 0, 0)
     await client.async_get_energy_data(start, end)
 
     playback_call = session.get.await_args_list[1]
@@ -360,139 +466,35 @@ async def test_async_get_energy_data_sends_auth_and_csrf_headers():
 
 
 async def test_async_get_energy_data_empty_response():
-    """Empty playback response returns an empty list, even after the fallback."""
+    """Empty playback response returns an empty list."""
     equipment_json = _load_fixture("equipment.json")
     session_cookie = _make_cookie("se_monitoring_auth", "session_value")
     session = _make_mock_session(cookies=[session_cookie])
 
     equipment_resp = _mock_response(json_data=equipment_json)
-    empty_resp = _mock_response(json_data={"timeSlotsCount": 0, "optimizerSerials": [], "compressPowerData": []})
-    empty_verbose_resp = _mock_response(json_data={"optimizerPowerMeasurementsList": []})
-    session.get = AsyncMock(side_effect=[equipment_resp, empty_resp, empty_verbose_resp])
+    empty_resp = _mock_response(json_data={"optimizerPowerMeasurementsList": []})
+    session.get = AsyncMock(side_effect=[equipment_resp, empty_resp])
 
     client = SolarEdgeWeb("u", "p", "123", session, timeout=5)
     client._last_login_time = 1e12
     client._auth_headers = {"Authorization": "Bearer test"}
 
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    end = datetime(2026, 7, 30, 4, 0, 0, tzinfo=timezone.utc)
-    result = await client.async_get_energy_data(start, end)
-    assert result == []
+    assert await client.async_get_energy_data() == []
+    assert session.get.await_count == 2
 
 
-def test_decode_playback_header_only_returns_empty(caplog):
-    """A header-only compressPowerData warns instead of yielding silent zeros.
-
-    See https://github.com/Solarlibs/solaredge-web/issues/13
-    """
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    resp = {
-        "timeSlotsCount": 48,
-        "optimizerSerials": [f"7A01234{i}" for i in range(10)],
-        "compressPowerData": [2.0, 2.0],
-    }
-    with caplog.at_level(logging.WARNING):
-        assert _decode_playback(resp, start, {}) == []
-    assert "no measurements" in caplog.text
-
-
-def test_decode_playback_malformed_header_returns_empty():
-    """Truncated or non-numeric headers return [] instead of raising."""
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    # Only the version entry, no data_start_idx.
-    assert _decode_playback({"timeSlotsCount": 4, "optimizerSerials": ["X"], "compressPowerData": [2.0]}, start, {}) == []
-    # Non-numeric header.
-    assert (
-        _decode_playback(
-            {"timeSlotsCount": 4, "optimizerSerials": ["X"], "compressPowerData": [2.0, "nope", 0.0, 0.0, 1.0]},
-            start,
-            {},
-        )
-        == []
-    )
-    # Non-numeric timeSlotsCount.
-    assert (
-        _decode_playback({"timeSlotsCount": "many", "optimizerSerials": ["X"], "compressPowerData": [2.0, 4.0]}, start, {})
-        == []
-    )
-    # Non-numeric or negative optimizer offsets are skipped without raising or indexing from the end.
-    result = _decode_playback(
-        {
-            "timeSlotsCount": 2,
-            "optimizerSerials": ["OPT_BAD", "OPT_NEG", "OPT_OK"],
-            "compressPowerData": [2.0, 8.0, 0.0, "bad", 0.0, -1, 0.0, 0, 100.0, 200.0],
-        },
-        start,
-        {},
-    )
-    assert [ed.values for ed in result] == [{"OPT_OK": 100.0}, {"OPT_OK": 200.0}]
-
-
-def test_decode_playback_verbose_matches_compact():
-    """The verbose decoder produces the same values and slots as the compact one."""
-    verbose = _load_fixture("playback_verbose.json")
-    site_structure = _load_fixture("equipment.json")["siteStructure"]
-
-    result = _decode_playback_verbose(verbose, site_structure)
-
-    # Sparse: only the three slots that carry production.
-    assert [ed.start_time for ed in result] == [
-        datetime(2026, 7, 30, 1, 0),
-        datetime(2026, 7, 30, 3, 0),
-        datetime(2026, 7, 31, 9, 0),
-    ]
-    # measurementTime carries the site offset; slots come back naive local.
-    assert all(ed.start_time.tzinfo is None for ed in result)
-
-    slot1 = result[0].values
-    assert slot1["7A012345-CA"] == 100.0
-    assert slot1["7A012346-CA"] == 50.0
-    assert slot1["7E012345_31"] == 150.0
-    assert slot1["7E012345-57"] == 150.0
-    assert slot1["TESTSITE01"] == 150.0
-
-
-def test_decode_playback_verbose_filters_to_window():
-    """Measurements outside [start_date, end_date] are dropped."""
-    verbose = _load_fixture("playback_verbose.json")
-    site_structure = _load_fixture("equipment.json")["siteStructure"]
-
-    result = _decode_playback_verbose(
-        verbose,
-        site_structure,
-        datetime(2026, 7, 30, 0, 0),
-        datetime(2026, 7, 30, 4, 0),
-    )
-
-    assert [ed.start_time for ed in result] == [datetime(2026, 7, 30, 1, 0), datetime(2026, 7, 30, 3, 0)]
-
-
-def test_decode_playback_verbose_empty():
-    """A verbose response without measurements returns an empty list."""
-    assert _decode_playback_verbose({}, {}) == []
-
-
-async def test_async_get_energy_data_falls_back_to_verbose():
-    """A header-only compact payload falls back to the verbose endpoint."""
+async def test_async_get_energy_data_wide_explicit_window_probes_and_shifts():
+    """A cold explicit 7-day window probes once, learns the offset, and re-requests shifted."""
     equipment_json = _load_fixture("equipment.json")
-    verbose_json = _load_fixture("playback_verbose.json")
+    playback_json = _load_fixture("playback.json")
     session_cookie = _make_cookie("se_monitoring_auth", "session_value")
     session = _make_mock_session(cookies=[session_cookie])
 
-    equipment_resp = _mock_response(json_data=equipment_json)
-    header_only_resp = _mock_response(
-        json_data={
-            "timeSlotsCount": 4,
-            "optimizerSerials": ["7A012345", "7A012346"],
-            "compressPowerData": [2.0, 2.0],
-        }
-    )
     session.get = AsyncMock(
         side_effect=[
-            equipment_resp,
-            header_only_resp,
-            _mock_response(json_data=verbose_json),
-            _mock_response(json_data=verbose_json),
+            _mock_response(json_data=equipment_json),
+            _mock_response(json_data=playback_json),
+            _mock_response(json_data=playback_json),
         ]
     )
 
@@ -500,41 +502,33 @@ async def test_async_get_energy_data_falls_back_to_verbose():
     client._last_login_time = 1e12
     client._auth_headers = {"Authorization": "Bearer test"}
 
-    start = datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc)
-    end = datetime(2026, 7, 30, 4, 0, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 7, 24, 0, 0, 0)
+    end = datetime(2026, 7, 31, 23, 59, 59)
     result = await client.async_get_energy_data(start, end)
 
-    # Compact first, then verbose with the window as-is to learn the offset.
-    assert "optimizers-compact" in session.get.await_args_list[1].args[0]
-    probe_url = session.get.await_args_list[2].args[0]
+    probe_url = session.get.await_args_list[1].args[0]
     assert "/optimizers?" in probe_url
-    assert "start-date=2026-07-30T00:00:00Z" in probe_url
+    assert "start-date=2026-07-24T00:00:00Z" in probe_url
 
     # The fixture is stamped -07:00, so the window is re-requested shifted by +7h.
-    shifted_url = session.get.await_args_list[3].args[0]
-    assert "start-date=2026-07-30T07:00:00Z" in shifted_url
-    assert "end-date=2026-07-30T11:00:00Z" in shifted_url
+    shifted_url = session.get.await_args_list[2].args[0]
+    assert "start-date=2026-07-24T07:00:00Z" in shifted_url
+    assert "end-date=2026-08-01T06:59:59Z" in shifted_url
     assert client._site_utc_offset == timedelta(hours=-7)
-
-    # The result is filtered back to the requested local window.
-    assert [ed.start_time for ed in result] == [datetime(2026, 7, 30, 1, 0), datetime(2026, 7, 30, 3, 0)]
-    assert result[0].values["7A012345-CA"] == 100.0
-    assert result[0].values["TESTSITE01"] == 150.0
+    assert len(result) == 192
 
 
-async def test_verbose_fallback_reuses_cached_offset():
-    """Once the site UTC offset is known, the verbose window is fetched once."""
+async def test_async_get_energy_data_reuses_cached_offset_and_corrects_dst():
+    """Cached UTC offset fetches once, and self-corrects when DST shifts."""
     equipment_json = _load_fixture("equipment.json")
-    verbose_json = _load_fixture("playback_verbose.json")
+    playback_json = _load_fixture("playback.json")
     session_cookie = _make_cookie("se_monitoring_auth", "session_value")
     session = _make_mock_session(cookies=[session_cookie])
 
-    header_only = {"timeSlotsCount": 4, "optimizerSerials": ["7A012345"], "compressPowerData": [2.0, 2.0]}
     session.get = AsyncMock(
         side_effect=[
             _mock_response(json_data=equipment_json),
-            _mock_response(json_data=header_only),
-            _mock_response(json_data=verbose_json),
+            _mock_response(json_data=playback_json),
         ]
     )
 
@@ -545,30 +539,70 @@ async def test_verbose_fallback_reuses_cached_offset():
 
     result = await client.async_get_energy_data(datetime(2026, 7, 30, 0, 0, 0), datetime(2026, 7, 30, 4, 0, 0))
 
-    assert session.get.await_count == 3
-    assert "start-date=2026-07-30T07:00:00Z" in session.get.await_args_list[2].args[0]
-    assert [ed.start_time for ed in result] == [datetime(2026, 7, 30, 1, 0), datetime(2026, 7, 30, 3, 0)]
+    assert session.get.await_count == 2
+    assert "start-date=2026-07-30T07:00:00Z" in session.get.await_args_list[1].args[0]
+    assert "end-date=2026-07-30T11:00:00Z" in session.get.await_args_list[1].args[0]
+    assert [ed.start_time for ed in result] == [
+        datetime(2026, 7, 30, 0, 0),
+        datetime(2026, 7, 30, 1, 0),
+        datetime(2026, 7, 30, 2, 0),
+        datetime(2026, 7, 30, 3, 0),
+    ]
+
+    # Now simulate a stale winter offset (-8h) against a summer (-7h) response.
+    session.get = AsyncMock(
+        side_effect=[
+            _mock_response(json_data=playback_json),
+            _mock_response(json_data=playback_json),
+        ]
+    )
+    client._site_utc_offset = timedelta(hours=-8)
+    await client.async_get_energy_data(datetime(2026, 7, 30, 0, 0, 0), datetime(2026, 7, 30, 4, 0, 0))
+
+    assert session.get.await_count == 2
+    assert "start-date=2026-07-30T08:00:00Z" in session.get.await_args_list[0].args[0]
+    assert "start-date=2026-07-30T07:00:00Z" in session.get.await_args_list[1].args[0]
+    assert client._site_utc_offset == timedelta(hours=-7)
 
 
-async def test_async_get_energy_data_no_fallback_when_compact_has_data():
-    """The verbose endpoint is not called when the compact response is usable."""
+async def test_async_get_energy_data_uses_cached_site_timezone():
+    """If site information is already cached, its IANA timezone avoids probing even on a 7-day range."""
     equipment_json = _load_fixture("equipment.json")
     playback_json = _load_fixture("playback.json")
     session_cookie = _make_cookie("se_monitoring_auth", "session_value")
     session = _make_mock_session(cookies=[session_cookie])
-
     session.get = AsyncMock(side_effect=[_mock_response(json_data=equipment_json), _mock_response(json_data=playback_json)])
 
     client = SolarEdgeWeb("u", "p", "123", session, timeout=5)
     client._last_login_time = 1e12
     client._auth_headers = {"Authorization": "Bearer test"}
+    client._site_information = _load_fixture("site_information.json")
 
-    await client.async_get_energy_data(
-        datetime(2026, 7, 30, 0, 0, 0, tzinfo=timezone.utc),
-        datetime(2026, 7, 30, 4, 0, 0, tzinfo=timezone.utc),
-    )
+    await client.async_get_energy_data(datetime(2026, 7, 24, 0, 0, 0), datetime(2026, 7, 31, 23, 59, 59))
 
     assert session.get.await_count == 2
+    url = session.get.await_args_list[1].args[0]
+    assert "start-date=2026-07-24T07:00:00Z" in url
+    assert "end-date=2026-08-01T06:59:59Z" in url
+
+
+async def test_async_get_energy_data_warns_on_too_wide_range(caplog):
+    """A range of 8 days or more logs a warning before requesting."""
+    equipment_json = _load_fixture("equipment.json")
+    playback_json = _load_fixture("playback.json")
+    session_cookie = _make_cookie("se_monitoring_auth", "session_value")
+    session = _make_mock_session(cookies=[session_cookie])
+    session.get = AsyncMock(side_effect=[_mock_response(json_data=equipment_json), _mock_response(json_data=playback_json)])
+
+    client = SolarEdgeWeb("u", "p", "123", session, timeout=5)
+    client._last_login_time = 1e12
+    client._auth_headers = {"Authorization": "Bearer test"}
+    client._site_utc_offset = timedelta(hours=-7)
+
+    with caplog.at_level(logging.WARNING):
+        await client.async_get_energy_data(datetime(2026, 7, 22, 0, 0), datetime(2026, 7, 30, 0, 0))
+
+    assert "wider than the 7 days" in caplog.text
 
 
 async def test_login_failure_raises_401():
